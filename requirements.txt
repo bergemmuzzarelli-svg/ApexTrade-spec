@@ -1,0 +1,8 @@
+streamlit
+pandas
+beautifulsoup4
+deep-translator
+jinja2
+playwright
+openpyxl
+lxml

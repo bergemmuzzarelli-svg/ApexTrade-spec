@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: apextradespec
+    env: docker
+    plan: free
+    healthCheckPath: /_stcore/health
+    envVars:
+      - key: PORT
+        value: 8501
