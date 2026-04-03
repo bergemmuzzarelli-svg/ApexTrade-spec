@@ -48,6 +48,7 @@ BRAND = {
     "app_title": "🚘 Apex Trade 配置表生成器",
     "tagline": "Global Vehicle Configuration Matrix",
     "contact_title": "Apex Trade Sales Team",
+    "contact_phone": "+86 18687779757",
     "contact_subtitle": "Scan WeChat or WhatsApp QR to connect",
     "download_name": "apex_trade_spec_sheet.html",
     "wechat_paths": ["apex_wechat.png"],
@@ -427,6 +428,7 @@ class SpecLogic:
     
     .contact-info { text-align: right; }
     .contact-row { display: block; color: {{ theme.contact_accent }}; font-weight: 700; font-size: 16px; margin-bottom: 4px; }
+    .contact-phone { display: block; color: {{ theme.header_text }}; font-weight: 600; font-size: 14px; margin-bottom: 4px; }
     .contact-sub { display: block; color: {{ theme.contact_subtext }}; font-size: 11px; }
 
     .qr-group { display: flex; gap: 15px; }
@@ -499,6 +501,7 @@ class SpecLogic:
         <div class="header-right">
             <div class="contact-info">
                 <span class="contact-row">{{ brand.contact_title }}</span>
+                <span class="contact-phone">{{ brand.contact_phone }}</span>
                 <span class="contact-sub">{{ brand.contact_subtitle }}</span>
             </div>
             <div class="qr-group">
@@ -572,6 +575,133 @@ class SpecLogic:
             theme=THEME,
             watermark_svg=watermark_svg,
         )
+
+def build_live_editor(html, download_name):
+    html_json = json.dumps(html)
+    name_json = json.dumps(download_name)
+    return f"""
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<style>
+    * {{ box-sizing: border-box; }}
+    body {{
+        margin: 0;
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+        background: #f8fafc;
+        color: #0f172a;
+    }}
+    .toolbar {{
+        position: sticky;
+        top: 0;
+        z-index: 10;
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        padding: 14px 16px;
+        background: rgba(15, 23, 42, 0.96);
+        border-bottom: 1px solid rgba(148, 163, 184, 0.28);
+    }}
+    .toolbar button {{
+        border: 0;
+        border-radius: 10px;
+        padding: 10px 14px;
+        font-size: 14px;
+        font-weight: 700;
+        cursor: pointer;
+    }}
+    .primary {{ background: #2563eb; color: #fff; }}
+    .secondary {{ background: #e2e8f0; color: #0f172a; }}
+    .hint {{ color: #cbd5e1; font-size: 13px; }}
+    iframe {{
+        width: 100%;
+        height: 980px;
+        border: 0;
+        background: #fff;
+    }}
+</style>
+</head>
+<body>
+    <div class="toolbar">
+        <button class="primary" id="downloadBtn">下载当前 HTML</button>
+        <button class="secondary" id="toggleEditBtn">关闭编辑</button>
+        <button class="secondary" id="resetBtn">恢复原稿</button>
+        <span class="hint">直接在下方预览中点击文字或表格内容即可修改，然后下载当前版本</span>
+    </div>
+    <iframe id="previewFrame"></iframe>
+<script>
+    const originalHtml = {html_json};
+    const downloadName = {name_json};
+    const frame = document.getElementById('previewFrame');
+    const toggleEditBtn = document.getElementById('toggleEditBtn');
+    let editable = true;
+
+    function injectEditorStyle(doc) {{
+        if (doc.getElementById('apex-live-editor-style')) return;
+        const style = doc.createElement('style');
+        style.id = 'apex-live-editor-style';
+        style.textContent = `
+            * {{
+                caret-color: #2563eb !important;
+            }}
+            *:focus {{
+                outline: 2px dashed rgba(37, 99, 235, 0.75) !important;
+                outline-offset: 2px !important;
+            }}
+            ::selection {{
+                background: rgba(56, 189, 248, 0.35);
+            }}
+        `;
+        doc.head.appendChild(style);
+    }}
+
+    function applyEditableState() {{
+        const doc = frame.contentDocument;
+        if (!doc) return;
+        injectEditorStyle(doc);
+        doc.designMode = editable ? 'on' : 'off';
+        toggleEditBtn.textContent = editable ? '关闭编辑' : '开启编辑';
+    }}
+
+    function loadHtml(html) {{
+        frame.srcdoc = html;
+    }}
+
+    frame.addEventListener('load', () => {{
+        setTimeout(applyEditableState, 60);
+    }});
+
+    document.getElementById('toggleEditBtn').addEventListener('click', () => {{
+        editable = !editable;
+        applyEditableState();
+    }});
+
+    document.getElementById('resetBtn').addEventListener('click', () => {{
+        editable = true;
+        loadHtml(originalHtml);
+    }});
+
+    document.getElementById('downloadBtn').addEventListener('click', () => {{
+        const doc = frame.contentDocument;
+        if (!doc) return;
+        const finalHtml = '<!DOCTYPE html>\\n' + doc.documentElement.outerHTML;
+        const blob = new Blob([finalHtml], {{ type: 'text/html;charset=utf-8' }});
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = downloadName;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        URL.revokeObjectURL(url);
+    }});
+
+    loadHtml(originalHtml);
+</script>
+</body>
+</html>
+    """
 
 # ================= UI =================
 with st.sidebar:
@@ -711,9 +841,9 @@ elif st.session_state.step == 2:
 elif st.session_state.step == 3:
     tool = SpecLogic()
     html = tool.render_html(st.session_state.processed_data)
-    col1, col2 = st.columns([1,4])
+    col1, col2 = st.columns([1,5])
     with col1:
-        st.download_button("📥 下载 HTML", html, BRAND["download_name"], "text/html")
-    with col2:
         if st.button("⬅️ 返回修改"): st.session_state.step = 2; st.rerun()
-    st.components.v1.html(html, height=800, scrolling=True)
+    with col2:
+        st.caption("直接在下方预览里修改内容，下载按钮会导出你当前编辑后的 HTML。")
+    st.components.v1.html(build_live_editor(html, BRAND["download_name"]), height=1080, scrolling=True)
