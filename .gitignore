@@ -15,6 +15,7 @@ __pycache__/
 playwright-report/
 test-results/
 *.trace.zip
+.yiche_storage.json
 
 # OS/IDE
 .vscode/

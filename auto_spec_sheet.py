@@ -7,12 +7,169 @@ import math
 import time
 import os
 import base64
+import requests
 import pandas as pd
 from concurrent.futures import ThreadPoolExecutor
 from bs4 import BeautifulSoup
 from deep_translator import GoogleTranslator
 from jinja2 import Template
 from urllib.parse import quote
+
+
+class DeepSeekTranslator:
+    # 放一个和 deep_translator.GoogleTranslator 一样的 translate(text) 接口，方便直接替换。
+    # 走 LLM 做汽车术语翻译，比机翻拼音/字面翻准得多，且国内直连不用 VPN。
+    LANGUAGE_NAMES = {"en": "English", "fr": "French", "es": "Spanish"}
+    ENDPOINT = "https://api.deepseek.com/v1/chat/completions"
+
+    def __init__(self, api_key, target_language="en"):
+        self.api_key = api_key
+        self.target_name = self.LANGUAGE_NAMES.get(target_language, "English")
+        self.session = requests.Session()
+        self.session.headers.update({
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        })
+        self.system_prompt = (
+            f"You are a professional Chinese-to-{self.target_name} translator for "
+            "automotive export specification sheets. "
+            "Translation rules: "
+            "(1) Use standard industry terminology (e.g., 前置前驱→FWD, 多连杆→Multi-link, 涡轮增压→Turbocharged, 适时四驱→On-demand 4WD). "
+            "(2) Preserve all numbers, units, and measurements exactly (L, kW, Nm, km/h, mm, kg, %, etc.). "
+            "(3) Keep Chinese car brand names in their official international form (BYD, Chery, Jetour, NIO, Geely, GWM, Zeekr, etc.). "
+            "(4) Keep the output concise — it's a spec-table cell, not a sentence. "
+            "(5) Return ONLY the translation. No quotes, no explanation, no markdown, no leading/trailing whitespace."
+        )
+
+    def translate(self, text):
+        if not text or not text.strip():
+            return text
+        try:
+            resp = self.session.post(
+                self.ENDPOINT,
+                json={
+                    "model": "deepseek-chat",
+                    "messages": [
+                        {"role": "system", "content": self.system_prompt},
+                        {"role": "user", "content": text},
+                    ],
+                    "temperature": 0.1,
+                    "max_tokens": 200,
+                },
+                timeout=30,
+            )
+            resp.raise_for_status()
+            return resp.json()["choices"][0]["message"]["content"].strip()
+        except Exception:
+            return text
+
+    def bulk_translate(self, texts, batch_size=30, max_workers=5):
+        # 一次 prompt 翻一整个 batch，返回 JSON 数组。比单条调快 5-10 倍。
+        # 某个 batch 失败会回退到单条调用。
+        if not texts:
+            return {}
+        unique = list(dict.fromkeys(str(t) for t in texts))
+        batches = [unique[i:i+batch_size] for i in range(0, len(unique), batch_size)]
+
+        def translate_batch(batch):
+            user_prompt = (
+                "Translate each Chinese item in the JSON array below. "
+                "Return ONLY a JSON object of the form {\"translations\": [...]} where "
+                "the array has the SAME length and ORDER as the input. "
+                "Do not merge, split, or reorder items.\n\n"
+                f"Items: {json.dumps(batch, ensure_ascii=False)}"
+            )
+            try:
+                r = self.session.post(
+                    self.ENDPOINT,
+                    json={
+                        "model": "deepseek-chat",
+                        "messages": [
+                            {"role": "system", "content": self.system_prompt},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                        "temperature": 0.1,
+                        "response_format": {"type": "json_object"},
+                        "max_tokens": 4000,
+                    },
+                    timeout=90,
+                )
+                r.raise_for_status()
+                raw = r.json()["choices"][0]["message"]["content"]
+                parsed = json.loads(raw)
+                arr = parsed.get("translations") if isinstance(parsed, dict) else None
+                if not isinstance(arr, list) or len(arr) != len(batch):
+                    return None
+                return dict(zip(batch, (str(x).strip() for x in arr)))
+            except Exception:
+                return None
+
+        result = {}
+        with ThreadPoolExecutor(max_workers=max_workers) as ex:
+            for batch, partial in zip(batches, ex.map(translate_batch, batches)):
+                if partial is None:
+                    for t in batch:
+                        result[t] = self.translate(t)
+                else:
+                    result.update(partial)
+        return result
+
+# ==========================================
+# 🏷️ Chinese Car Brand → Official International Name
+# ==========================================
+BRAND_DICT = {
+    "捷途": "Jetour",
+    "奇瑞": "Chery",
+    "比亚迪": "BYD",
+    "吉利": "Geely",
+    "长城": "GWM",
+    "哈弗": "Haval",
+    "坦克": "Tank",
+    "欧拉": "ORA",
+    "魏牌": "WEY",
+    "长安": "Changan",
+    "深蓝": "Deepal",
+    "启源": "Qiyuan",
+    "红旗": "Hongqi",
+    "奔腾": "Bestune",
+    "荣威": "Roewe",
+    "名爵": "MG",
+    "五菱": "Wuling",
+    "宝骏": "Baojun",
+    "广汽": "GAC",
+    "传祺": "Trumpchi",
+    "埃安": "Aion",
+    "昊铂": "Hyptec",
+    "蔚来": "NIO",
+    "小鹏": "XPeng",
+    "理想": "Li Auto",
+    "零跑": "Leapmotor",
+    "哪吒": "Neta",
+    "极氪": "Zeekr",
+    "领克": "Lynk & Co",
+    "极越": "Jiyue",
+    "智己": "IM Motors",
+    "飞凡": "R Auto",
+    "方程豹": "Fangchengbao",
+    "仰望": "Yangwang",
+    "腾势": "Denza",
+    "问界": "AITO",
+    "智界": "Luxeed",
+    "享界": "Stelato",
+    "启辰": "Venucia",
+    "东风": "Dongfeng",
+    "风行": "Forthing",
+    "风神": "Aeolus",
+    "岚图": "Voyah",
+    "猛士": "Mengshi",
+    "日产": "Nissan",
+    "丰田": "Toyota",
+    "本田": "Honda",
+    "大众": "Volkswagen",
+    "奥迪": "Audi",
+    "宝马": "BMW",
+    "奔驰": "Mercedes-Benz",
+}
 
 # ==========================================
 # 📚 Local Automotive Dictionary
@@ -39,8 +196,43 @@ AUTO_DICT = {
     "真皮": "Leather", "仿皮": "Faux Leather", "全液晶仪表盘": "Full LCD Cluster",
     "中控彩色液晶屏": "Center Screen", "LED日间行车灯": "LED DRL", "自动头灯": "Auto Headlights",
     "自动空调": "Auto AC", "后座出风口": "Rear Vents", "双温区": "Dual-zone",
-    "WLTC纯电续航": "WLTC Range", "NEDC纯电续航": "NEDC Range" 
+    "WLTC纯电续航": "WLTC Range", "NEDC纯电续航": "NEDC Range"
 }
+
+LANGUAGE_CONFIGS = {
+    "英语": {
+        "code": "en",
+        "series_label": "车系英文名 (表头)",
+        "optional": "Optional",
+        "template": {
+            "html_lang": "en",
+            "parameter": "Parameter",
+            "quotation": "Quotation"
+        }
+    },
+    "法语": {
+        "code": "fr",
+        "series_label": "车系法语名 (表头)",
+        "optional": "En option",
+        "template": {
+            "html_lang": "fr",
+            "parameter": "Paramètre",
+            "quotation": "Devis"
+        }
+    },
+    "西班牙语": {
+        "code": "es",
+        "series_label": "车系西班牙语名 (表头)",
+        "optional": "Opcional",
+        "template": {
+            "html_lang": "es",
+            "parameter": "Parámetro",
+            "quotation": "Cotización"
+        }
+    }
+}
+
+LANGUAGE_CONFIGS_BY_CODE = {cfg["code"]: cfg for cfg in LANGUAGE_CONFIGS.values()}
 
 BRAND = {
     "company_name": "Apex Trade",
@@ -91,14 +283,91 @@ if 'raw_data' not in st.session_state: st.session_state.raw_data = None
 if 'processed_data' not in st.session_state: st.session_state.processed_data = None
 if 'suggested_series' not in st.session_state: st.session_state.suggested_series = ""
 if 'debug_logs' not in st.session_state: st.session_state.debug_logs = []
+if 'output_language' not in st.session_state: st.session_state.output_language = "英语"
+if 'suggested_series_language' not in st.session_state: st.session_state.suggested_series_language = "英语"
+if 'car_series_name' not in st.session_state: st.session_state.car_series_name = ""
+if 'last_selected_models' not in st.session_state: st.session_state.last_selected_models = []
+if 'last_quotes_map' not in st.session_state: st.session_state.last_quotes_map = {}
+if 'processed_data_language' not in st.session_state: st.session_state.processed_data_language = ""
+if 'last_diag' not in st.session_state: st.session_state.last_diag = None
+
+
+def extract_yiche_car_id(url):
+    # 从易车 URL 抽出 m{id}，没有返回 None。
+    m = re.search(r'/m(\d+)/', url or '')
+    return m.group(1) if m else None
+
+
+def filter_raw_to_car_id(raw, target_id):
+    # 把 car_ids / models / 每条 spec 的 row_values 同步过滤到 target_id 对应的那一列。
+    # 找不到就原样返回 + False（调用方可据此给警告）。
+    car_ids = raw.get("car_ids") or []
+    if not car_ids or not target_id:
+        return raw, False
+    try:
+        idx = car_ids.index(str(target_id))
+    except ValueError:
+        return raw, False
+    filtered = {
+        "series_name": raw.get("series_name", ""),
+        "models": [raw["models"][idx]],
+        "car_ids": [car_ids[idx]],
+        "specs": [
+            {
+                "section": r["section"],
+                "label": r["label"],
+                "row_values": [r["row_values"][idx]] if idx < len(r.get("row_values", [])) else ["-"],
+            }
+            for r in raw.get("specs", [])
+        ],
+    }
+    return filtered, True
+
+
+def build_series_suggestion(raw_data, tool):
+    # 车系名来源优先级：
+    #   1. scraper 从 <title> 解析的 series_from_title（最可靠）
+    #   2. API 返回的 serialName（raw_data['series_name']）
+    #   3. HTML 面包屑（parse_html_data 兜底）
+    # 不再用车型名兜底——那只会把"冠军版 1.5T PRO"翻成 series，完全错。
+    diag = st.session_state.get('last_diag') or {}
+    detected_series = (diag.get('series_from_title') or '').strip() or raw_data.get('series_name', '').strip()
+
+    if not detected_series:
+        tool.log("⚠️ 没能从 title / API / 面包屑里拿到车系名，请手动填写")
+        return ""
+
+    detected_series = tool.clean_name_string(detected_series)
+    detected_series = re.sub(r'^\s*[\d\.]+[wW万]?\s*', '', detected_series)
+
+    translated_series = tool.translate_text(detected_series).strip()
+    translated_series = tool.clean_name_string(translated_series)
+
+    tool.log(f"Series: '{detected_series}' -> '{translated_series}'")
+    return translated_series
+
 
 class SpecLogic:
-    def __init__(self, proxy_url=None):
-        if proxy_url:
-            os.environ['http_proxy'] = proxy_url
-            os.environ['https_proxy'] = proxy_url
-        self.translator = GoogleTranslator(source='auto', target='en')
-        self.cache = {} 
+    def __init__(self, yiche_proxy=None, translator_proxy=None, target_language="en",
+                 translator_engine="deepseek", deepseek_api_key=None):
+        # 易车要国内 IP（WAF 风控），Google Translate 要海外网络 —— 必须分开走。
+        # DeepSeek 走 api.deepseek.com，国内直连，不需要翻译代理。
+        self.yiche_proxy = (yiche_proxy or "").strip() or None
+        translator_proxy = (translator_proxy or "").strip() or None
+        if translator_proxy:
+            os.environ['http_proxy'] = translator_proxy
+            os.environ['https_proxy'] = translator_proxy
+        else:
+            os.environ.pop('http_proxy', None)
+            os.environ.pop('https_proxy', None)
+        self.target_language = target_language
+        self.language_config = LANGUAGE_CONFIGS_BY_CODE.get(target_language, LANGUAGE_CONFIGS["英语"])
+        self.translator_engine = translator_engine
+        if translator_engine == "deepseek" and deepseek_api_key:
+            self.translator = DeepSeekTranslator(deepseek_api_key, target_language)
+        else:
+            self.translator = GoogleTranslator(source='auto', target=target_language)
+        self.cache = {}
 
     def log(self, message):
         st.session_state.debug_logs.append(message)
@@ -106,16 +375,18 @@ class SpecLogic:
 
     def fetch_url(self, url):
         command = [sys.executable, "scraper.py", url]
-        for attempt in range(2): 
+        if self.yiche_proxy:
+            command.append(self.yiche_proxy)
+        for attempt in range(2):
             try:
                 result = subprocess.run(
-                    command, capture_output=True, text=True, encoding='utf-8', 
+                    command, capture_output=True, text=True, encoding='utf-8',
                     errors='ignore', check=False, timeout=100
                 )
                 output = result.stdout.strip()
-                if result.stderr.strip(): 
+                if result.stderr.strip():
                     self.log(f"⚠️ Scraper warning: {result.stderr.strip()}")
-                
+
                 if output.startswith("ERROR:"): raise Exception(output)
                 if not output: raise Exception("Empty result")
                 return output
@@ -123,7 +394,28 @@ class SpecLogic:
                 if attempt == 1: raise e
                 time.sleep(2)
 
+    def extract_diag(self, content):
+        # 从 scraper 输出里取出 DIAG block（JSON）。失败返回 None。
+        m = re.search(r'DIAG_START\s*\n(.*?)\nDIAG_END', content, re.DOTALL)
+        if not m:
+            return None
+        try:
+            return json.loads(m.group(1))
+        except Exception:
+            return None
+
     def smart_parse(self, content):
+        diag = self.extract_diag(content)
+        if diag:
+            st.session_state.last_diag = diag
+            self.log(f"DIAG: scraped_url={diag.get('scraped_url')} body={diag.get('body_length')} title={diag.get('page_title')!r}")
+            if diag.get("api_hits"):
+                self.log(f"命中 {len(diag['api_hits'])} 次 config/getconfig 接口")
+
+        if "BLOCKED_START" in content:
+            reason = content.split("BLOCKED_START")[1].strip()
+            raise Exception(f"🚫 抓取被阻断: {reason}")
+
         if "JSON_START" in content:
             self.log("✅ Detected JSON format")
             return self.parse_json_data(content.split("JSON_START")[1].strip())
@@ -137,15 +429,14 @@ class SpecLogic:
     def parse_json_data(self, json_content):
         data = json.loads(json_content) if isinstance(json_content, str) else json_content
         yiche = data.get("data", {})
-        
-        series_name = yiche.get("serialName", "")
-        brand_name = yiche.get("masterName", "") 
-        if not brand_name:
-            brand_name = yiche.get("brandName", "")
-        
-        self.log(f"JSON Extracted: Brand={brand_name}, Series={series_name}")
 
-        car_models = [f"{c.get('name','')} [{c.get('price','')}w]" if c.get('price') else c.get('name','') for c in yiche.get("carList", [])]
+        series_name = yiche.get("serialName", "")
+        self.log(f"JSON Extracted: Series={series_name}")
+
+        car_list = yiche.get("carList", [])
+        car_models = [f"{c.get('name','')} [{c.get('price','')}w]" if c.get('price') else c.get('name','') for c in car_list]
+        # carId 用于按 URL 里的 m{id} 过滤到指定款式
+        car_ids = [str(c.get("carId") or c.get("carid") or c.get("id") or "") for c in car_list]
         specs = []
         for cat in yiche.get("baseInfoList", []) + yiche.get("configList", []):
             for param in cat.get("list", []):
@@ -158,26 +449,21 @@ class SpecLogic:
                     vals.append(str(v))
                 if len(vals) < len(car_models): vals.extend(["-"] * (len(car_models) - len(vals)))
                 specs.append({"section": cat.get("name", "General"), "label": param.get("name", ""), "row_values": vals})
-        
-        return {"models": car_models, "specs": specs, "series_name": series_name, "brand_name": brand_name}
+
+        return {"models": car_models, "specs": specs, "series_name": series_name, "car_ids": car_ids}
 
     def parse_html_data(self, html_content):
         soup = BeautifulSoup(html_content, 'html.parser')
-        
+
         series_name = ""
-        brand_name = ""
-        
+
         bread_crumbs = soup.select(".bread-nav a")
-        
+
         if bread_crumbs and len(bread_crumbs) >= 3:
-            raw_brand = bread_crumbs[1].get_text(strip=True)
             raw_series = bread_crumbs[2].get_text(strip=True)
-            
-            brand_name = raw_brand.replace("品牌", "").replace("汽车", "")
-            brand_name = re.sub(r"[（）\(\)]", "", brand_name)
             series_name = re.sub(r"[（）\(\)]", "", raw_series)
-            self.log(f"Breadcrumb Extracted: Brand={brand_name}, Series={series_name}")
-            
+            self.log(f"Breadcrumb Extracted: Series={series_name}")
+
         else:
             title_tag = soup.find("title")
             if title_tag:
@@ -204,7 +490,7 @@ class SpecLogic:
                 if uid not in seen:
                     seen.add(uid)
                     models.append(f"{clean} [{p_txt}]" if p_txt else clean)
-        
+
         if not models:
             for n in soup.select(".car-style-info, .car-name"):
                 c = re.sub(r'\d+(\.\d+)?(万|元).*', '', n.get_text(strip=True)).strip()
@@ -218,9 +504,9 @@ class SpecLogic:
                 continue
             cells = row.find_all(["td", "th"])
             if not cells: continue
-            
+
             label = cells[0].get_text(strip=True)
-            
+
             vals = []
             for i, c in enumerate(cells[1:]):
                 if i >= len(models): break
@@ -233,100 +519,166 @@ class SpecLogic:
                 v = v.replace("万", "w").replace("元", "")
                 v = re.sub(r'\(暂无\)', '', v)
                 if "选配" in v and "Optional" not in v: v = v.replace("选配", "Optional")
-                
-                # --- Fix for incorrect price data in mileage/other fields ---
-                # Check if value looks like a price (e.g., "Starting from 14.18w") and label is NOT price related
+
                 if "指导价" not in label and "Price" not in label and "MSRP" not in label:
                      if re.search(r'\d+(\.\d+)?[w万]起?', v):
-                         # Try to clean it or replace with '-' if it seems completely wrong
-                         # For now, if it looks like price info in a non-price field, wipe it.
                          if "Range" in label or "续航" in label:
-                             # Specifically for range, if it has 'w' it's likely wrong
                              if 'w' in v or '万' in v:
-                                 v = "-" 
+                                 v = "-"
 
                 vals.append(v)
             if vals: specs.append({"section": curr_sec, "label": label, "row_values": vals})
-        
-        return {"models": models, "specs": specs, "series_name": series_name, "brand_name": brand_name}
+
+        return {"models": models, "specs": specs, "series_name": series_name, "car_ids": []}
 
     def translate_text(self, text):
-        if not text or text in ["-", "●"]: return text
-        for k, v in AUTO_DICT.items():
-            if k == text: return v
-            if k in text: text = text.replace(k, v)
-        if re.search(r'[\u4e00-\u9fa5]', text):
-            if text in self.cache: return self.cache[text]
+        if not text or text in ["-", "●", "○"]: return text
+        if text in self.cache: return self.cache[text]
+        if text == "○ Optional":
+            translated = f"○ {self.language_config['optional']}"
+            self.cache[text] = translated
+            return translated
+
+        working_text = text
+        # 品牌词典对所有语言生效（官方国际品牌名跨语言通用）。
+        # 必须在 AUTO_DICT / 机翻 之前，避免"捷途"被翻成拼音 Jietu。
+        for zh, intl in BRAND_DICT.items():
+            if zh in working_text:
+                working_text = working_text.replace(zh, intl)
+
+        if self.target_language == "en":
+            for k, v in AUTO_DICT.items():
+                if k == working_text:
+                    self.cache[text] = v
+                    return v
+                if k in working_text:
+                    working_text = working_text.replace(k, v)
+            if re.search(r'[\u4e00-\u9fa5]', working_text):
+                try:
+                    translated = self.translator.translate(working_text)
+                except:
+                    translated = working_text
+                self.cache[text] = translated
+                return translated
+            self.cache[text] = working_text
+            return working_text
+
+        if "选配" in working_text:
+            working_text = working_text.replace("选配", self.language_config["optional"])
+
+        if re.search(r'[\u4e00-\u9fa5A-Za-z]', working_text):
             try:
-                trans = self.translator.translate(text)
-                self.cache[text] = trans
-                return trans
-            except: return text
-        return text
+                translated = self.translator.translate(working_text)
+            except:
+                translated = working_text
+            self.cache[text] = translated
+            return translated
+
+        self.cache[text] = working_text
+        return working_text
 
     def clean_name_string(self, text):
         if not text: return ""
-        text = re.sub(r'\[.*?\]', '', text) 
+        text = re.sub(r'\[.*?\]', '', text)
         text = re.sub(r'\d{2,4}款', '', text)
-        text = re.sub(r'(\d+\.?\d*)\s*[wW万]', '', text) 
-        # text = re.sub(r'^\s*(\d+\.?\d*)\s*', '', text)
+        text = re.sub(r'(\d+\.?\d*)\s*[wW万]', '', text)
         text = text.replace("起", "")
         text = re.sub(r"[（）\(\)]", "", text)
         return text.strip()
 
-    def batch_translate(self, data, status_func, series_name_en, quotes_map):
+    def _prefetch_translations(self, data):
+        # 仅 DeepSeek 走批量。GoogleTranslator 单条调用已经很快，没必要加 batch。
+        if not isinstance(self.translator, DeepSeekTranslator):
+            return
+        to_translate = []
+        seen = set()
+        def collect(s):
+            if not s: return
+            s = str(s)
+            if s in seen or s in self.cache: return
+            if s in ("-", "●", "○"): return
+            processed = s
+            for zh, intl in BRAND_DICT.items():
+                if zh in processed:
+                    processed = processed.replace(zh, intl)
+            if not re.search(r'[\u4e00-\u9fa5]', processed):
+                self.cache[s] = processed
+                return
+            seen.add(s)
+            to_translate.append((s, processed))
+
+        for m in data.get('models', []):
+            collect(self.clean_name_string(m))
+        for r in data.get('specs', []):
+            collect(r.get('section', ''))
+            collect(r.get('label', ''))
+            for v in r.get('row_values', []):
+                collect(v)
+
+        if not to_translate:
+            return
+        processed_list = [p for _, p in to_translate]
+        bulk = self.translator.bulk_translate(processed_list)
+        for original, processed in to_translate:
+            if processed in bulk:
+                self.cache[original] = bulk[processed]
+        self.log(f"Prefetch: {len(to_translate)} 条中文 → 批量翻译完成 (cache 现有 {len(self.cache)} 条)")
+
+    def batch_translate(self, data, status_func, series_name_out, quotes_map):
+        status_func(f"🤖 批量预翻译 (引擎: {self.translator_engine})...")
+        self._prefetch_translations(data)
+
         status_func("🚀 正在构建标准车型名称...")
         new_models = []
-        quotes_list = [] 
-        
+        quotes_list = []
+
         for m in data['models']:
             user_quote = quotes_map.get(m, "")
             quotes_list.append(user_quote)
 
             clean = self.clean_name_string(m)
 
-            if series_name_en:
+            if series_name_out:
                 translated_trim = self.translate_text(clean)
                 translated_trim = self.clean_name_string(translated_trim)
-                
-                if series_name_en.lower() in translated_trim.lower():
-                    pattern = re.compile(re.escape(series_name_en), re.IGNORECASE)
+
+                if series_name_out.lower() in translated_trim.lower():
+                    pattern = re.compile(re.escape(series_name_out), re.IGNORECASE)
                     translated_trim = pattern.sub('', translated_trim).strip()
-                
+
                 ym = re.search(r'(\d{2})款', m)
                 yr = f"20{ym.group(1)}" if ym else ""
-                
-                parts = [p for p in [yr, series_name_en, translated_trim] if p]
+
+                parts = [p for p in [yr, series_name_out, translated_trim] if p]
             else:
                 full_trans = self.translate_text(clean)
                 full_trans = self.clean_name_string(full_trans)
-                
+
                 ym = re.search(r'(\d{2})款', m)
                 yr = f"20{ym.group(1)}" if ym else ""
                 parts = [p for p in [yr, full_trans] if p]
-                
+
             new_models.append(" ".join(parts))
-            
+
         data['models'] = new_models
-        data['model_quotes'] = quotes_list 
+        data['model_quotes'] = quotes_list
 
         specs = data['specs']
         status_func(f"🚀 正在并发翻译 {len(specs)} 条配置...")
         def proc(r):
+            source_label = r['label']
             r['section'] = self.translate_text(r['section'])
-            r['label'] = self.translate_text(r['label'])
-            
-            # Additional cleaning for specific rows during translation
+            r['label'] = self.translate_text(source_label)
+
             new_vals = []
             for v in r['row_values']:
                 trans_v = self.translate_text(v)
-                # Double check for price pollution in Range fields
-                if "Range" in r['label'] and ("w" in trans_v or "Start" in trans_v):
+                if ("续航" in source_label or "Range" in source_label) and ("w" in trans_v or "Start" in trans_v):
                      trans_v = "-"
                 new_vals.append(trans_v)
             r['row_values'] = new_vals
             return r
-            
+
         with ThreadPoolExecutor(max_workers=10) as ex:
             data['specs'] = list(ex.map(proc, specs))
         return data
@@ -359,36 +711,37 @@ class SpecLogic:
         for m in data['models']:
              m = self.clean_name_string(m)
              clean_models.append(m)
-             
+
         d_data = data.copy()
         d_data['models'] = clean_models
-        
+
+        labels = self.language_config["template"]
         f_specs = []
         for r in d_data['specs']:
             l = r['label'].lower()
-            if any(x in l for x in ["msrp", "指导价", "price"]): continue
+            if any(x in l for x in ["msrp", "指导价", "price", "prix", "precio", "tarif", "pdsf"]): continue
             r['is_diff'] = len(set(r['row_values'])) > 1
             f_specs.append(r)
         d_data['specs'] = f_specs
-        
+
         has_quotes = False
         if 'model_quotes' in d_data:
             for q in d_data['model_quotes']:
-                if q and str(q).strip(): 
+                if q and str(q).strip():
                     has_quotes = True
                     break
 
         template = """
 <!DOCTYPE html>
-<html lang="en">
+<html lang="{{ labels.html_lang }}">
 <head>
 <meta charset="UTF-8">
 <style>
-    body { 
-        font-family: 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; 
+    body {
+        font-family: 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
         background: linear-gradient(180deg, {{ theme.page_bg }} 0%, #f8fbff 100%);
-        margin: 0; padding: 20px; 
-        color: {{ theme.text }}; font-size: 13px; 
+        margin: 0; padding: 20px;
+        color: {{ theme.text }}; font-size: 13px;
     }
 
     .watermark-overlay {
@@ -400,32 +753,32 @@ class SpecLogic:
         background-repeat: repeat;
     }
 
-    .container { 
-        max-width: 98%; margin: 0 auto; 
+    .container {
+        max-width: 98%; margin: 0 auto;
         background: {{ theme.panel_bg }};
-        border-top: 6px solid {{ theme.panel_border }}; 
-        box-shadow: 0 14px 36px {{ theme.panel_shadow }}; 
-        position: relative; 
-        z-index: 1; 
+        border-top: 6px solid {{ theme.panel_border }};
+        box-shadow: 0 14px 36px {{ theme.panel_shadow }};
+        position: relative;
+        z-index: 1;
         border-radius: 18px;
         overflow: hidden;
     }
-    
-    .header { 
+
+    .header {
         background: linear-gradient(135deg, {{ theme.header_bg }} 0%, #1d4ed8 100%);
-        padding: 22px 30px; 
-        color: {{ theme.header_text }}; 
-        display: flex; 
-        justify-content: space-between; 
-        align-items: center; 
+        padding: 22px 30px;
+        color: {{ theme.header_text }};
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
         border-bottom: 1px solid {{ theme.header_border }};
     }
-    
+
     .brand-box h1 { margin: 0; font-size: 28px; font-weight: 900; letter-spacing: 1.5px; color: {{ theme.header_text }}; }
     .brand-box p { margin: 5px 0 0; font-size: 11px; color: {{ theme.header_subtext }}; text-transform: uppercase; letter-spacing: 1.4px; }
 
     .header-right { display: flex; align-items: center; gap: 25px; }
-    
+
     .contact-info { text-align: right; }
     .contact-row { display: block; color: {{ theme.contact_accent }}; font-weight: 700; font-size: 16px; margin-bottom: 4px; }
     .contact-phone { display: block; color: {{ theme.header_text }}; font-weight: 600; font-size: 14px; margin-bottom: 4px; }
@@ -433,7 +786,7 @@ class SpecLogic:
 
     .qr-group { display: flex; gap: 15px; }
     .qr-frame {
-        width: 100px; height: 100px; 
+        width: 100px; height: 100px;
         border: 4px solid rgba(255,255,255,0.28);
         border-radius: 12px;
         background: #fff;
@@ -441,25 +794,25 @@ class SpecLogic:
         display: flex; align-items: center; justify-content: center;
     }
     .qr-frame img { width: 100%; height: 100%; object-fit: contain; display: block; }
-    
+
     .table-wrapper { overflow-x: auto; width: 100%; border-top: 1px solid #e5edf8; }
     table { width: 100%; border-collapse: collapse; min-width: 1200px; }
-    
+
     th, td { padding: 12px 15px; border: 1px solid {{ theme.table_border }}; text-align: center; vertical-align: middle; font-size: 13px; }
-    
-    .label-col { 
-        position: sticky; left: 0; 
-        background-color: {{ theme.label_bg }}; 
-        width: 220px; min-width: 220px; 
+
+    .label-col {
+        position: sticky; left: 0;
+        background-color: {{ theme.label_bg }};
+        width: 220px; min-width: 220px;
         text-align: left; font-weight: 600; color: {{ theme.label_text }};
         z-index: 10; border-right: 2px solid {{ theme.sticky_divider }}; padding-left: 20px;
     }
-    
-    .model-header { 
+
+    .model-header {
         background-color: {{ theme.model_header_bg }}; color: {{ theme.model_header_text }}; font-weight: 700; font-size: 14px;
         height: 70px; position: sticky; top: 0; z-index: 20; border-bottom: 3px solid {{ theme.panel_border }}; line-height: 1.4;
     }
-    
+
     .quote-row td {
         background-color: #fff;
         color: {{ theme.quote_text }};
@@ -475,14 +828,14 @@ class SpecLogic:
         text-transform: uppercase;
     }
 
-    .section-row td { 
-        background-color: {{ theme.section_bg }}; color: {{ theme.section_text }}; text-align: left; font-weight: 700; 
+    .section-row td {
+        background-color: {{ theme.section_bg }}; color: {{ theme.section_text }}; text-align: left; font-weight: 700;
         text-transform: uppercase; padding: 10px 20px; font-size: 14px; letter-spacing: 1px;
     }
-    
+
     .diff { background-color: {{ theme.diff_bg }} !important; }
     .diff .label-col { background-color: {{ theme.diff_bg }} !important; color: {{ theme.diff_text }}; border-right: 2px solid {{ theme.panel_border }}; }
-    
+
     .dot { color: {{ theme.panel_border }}; font-weight: 900; font-size: 16px; margin-right: 4px; }
     .opt { color: {{ theme.optional_text }}; font-weight: 900; font-size: 16px; margin-right: 4px; }
 </style>
@@ -518,12 +871,12 @@ class SpecLogic:
             </div>
         </div>
     </div>
-    
+
     <div class="table-wrapper">
         <table>
             <thead>
                 <tr>
-                    <th class="label-col" style="background:{{ theme.dark_cell_bg }}; color:#fff;">Parameter</th>
+                    <th class="label-col" style="background:{{ theme.dark_cell_bg }}; color:#fff;">{{ labels.parameter }}</th>
                     {% for model in data.models %}
                     <th class="model-header">{{ model }}</th>
                     {% endfor %}
@@ -532,7 +885,7 @@ class SpecLogic:
             <tbody>
                 {% if has_quotes %}
                 <tr class="quote-row">
-                    <td class="label-col">QUOTATION</td>
+                    <td class="label-col">{{ labels.quotation }}</td>
                     {% for quote in data.model_quotes %}
                     <td>{{ quote }}</td>
                     {% endfor %}
@@ -573,8 +926,10 @@ class SpecLogic:
             has_quotes=has_quotes,
             brand=BRAND,
             theme=THEME,
+            labels=labels,
             watermark_svg=watermark_svg,
         )
+
 
 def build_live_editor(html, download_name):
     html_json = json.dumps(html)
@@ -703,17 +1058,83 @@ def build_live_editor(html, download_name):
 </html>
     """
 
+
+def load_deepseek_key():
+    # 本地优先读 .streamlit/secrets.toml，Render/线上读环境变量。
+    try:
+        key = st.secrets.get("DEEPSEEK_API_KEY")
+        if key: return key
+    except Exception:
+        pass
+    return os.environ.get("DEEPSEEK_API_KEY")
+
+
+def render_diag_panel():
+    d = st.session_state.get("last_diag")
+    if not d:
+        st.caption("（没有诊断信息——可能是 scraper 进程还没输出 DIAG block）")
+        return
+    c1, c2 = st.columns(2)
+    with c1:
+        st.metric("Body 字节数", d.get("body_length", 0))
+        st.metric("config/getconfig 接口命中", len(d.get("api_hits", [])))
+    with c2:
+        st.text(f"Final URL: {d.get('final_url', '-')}")
+        st.text(f"Page Title: {d.get('page_title', '-') or '(空)'}")
+        if d.get("series_from_title"):
+            st.text(f"Series from Title: {d['series_from_title']}")
+    if d.get("blocker"):
+        st.error(f"🚫 {d['blocker']}")
+    if d.get("exception"):
+        st.error(f"Scraper 异常: {d['exception']}")
+    if d.get("api_hits"):
+        st.markdown("**API 命中明细：**")
+        st.json(d["api_hits"])
+
+
 # ================= UI =================
 with st.sidebar:
     st.header("⚙️ Apex Trade 设置")
-    st.success("无需 API Key")
-    proxy = st.text_input("网络代理")
-    
-    # Debug switch
+    output_language = st.selectbox("输出语言", list(LANGUAGE_CONFIGS.keys()), key="output_language")
+
+    translator_engine_label = st.selectbox(
+        "翻译引擎",
+        ["DeepSeek (LLM, 国内直连)", "Google Translate (免费, 需海外网络)"],
+        help="DeepSeek 走 LLM，汽车术语更地道，国内直连无需代理。需要在 secrets.toml 或环境变量里配 DEEPSEEK_API_KEY",
+    )
+    translator_engine = "deepseek" if "DeepSeek" in translator_engine_label else "google"
+    deepseek_api_key = load_deepseek_key() if translator_engine == "deepseek" else None
+
+    if translator_engine == "deepseek":
+        if deepseek_api_key:
+            st.success(f"🔑 DeepSeek Key 已加载 (sk-...{deepseek_api_key[-4:]})")
+        else:
+            st.error("❌ 未找到 DEEPSEEK_API_KEY\n本地填 .streamlit/secrets.toml\n线上填 Render 环境变量")
+
+    yiche_proxy = st.text_input(
+        "🇨🇳 易车代理（国内 IP）",
+        help="易车被腾讯 WAF 风控，需国内代理绕开。格式: http://host:port / socks5://host:port",
+    )
+    translator_proxy = st.text_input(
+        "🌐 翻译代理（海外网络，仅 Google Translate 用）",
+        help="DeepSeek 不需要这个字段。Google Translate 需要海外网络时填。",
+        disabled=(translator_engine == "deepseek"),
+    )
+
     debug_mode = st.checkbox("🐞 显示调试信息 (Debug)", value=False)
-    
+
     if st.button("🔄 重置"):
-        st.session_state.step = 1; st.session_state.raw_data = None; st.session_state.suggested_series = ""; st.session_state.debug_logs=[]; st.rerun()
+        st.session_state.step = 1
+        st.session_state.raw_data = None
+        st.session_state.processed_data = None
+        st.session_state.suggested_series = ""
+        st.session_state.car_series_name = ""
+        st.session_state.last_selected_models = []
+        st.session_state.last_quotes_map = {}
+        st.session_state.processed_data_language = ""
+        st.session_state.debug_logs = []
+        st.session_state.last_diag = None
+        st.rerun()
 
     if debug_mode and st.session_state.debug_logs:
         st.markdown("### Debug Logs")
@@ -721,6 +1142,8 @@ with st.sidebar:
             st.text(log)
 
 st.title(BRAND["app_title"])
+language_config = LANGUAGE_CONFIGS[st.session_state.output_language]
+
 
 if st.session_state.step == 1:
     url = st.text_input("🔗 易车网址", "https://car.yiche.com/songplusdm/peizhi/")
@@ -729,82 +1152,78 @@ if st.session_state.step == 1:
         else:
             with st.spinner("⏳ Fetching..."):
                 try:
-                    tool = SpecLogic(proxy)
-                    st.session_state.debug_logs = [] # Clear logs
-                    st.session_state.raw_data = tool.smart_parse(tool.fetch_url(url))
-                    
-                    if not st.session_state.raw_data['models']: st.error("No data")
-                    else: 
-                        # --- V12.4 Logic ---
-                        detected_brand = st.session_state.raw_data.get('brand_name', '')
-                        detected_series = st.session_state.raw_data.get('series_name', '')
-                        
-                        tool.log(f"Initial Detected: Brand='{detected_brand}', Series='{detected_series}'")
+                    tool = SpecLogic(yiche_proxy, translator_proxy, target_language=language_config["code"], translator_engine=translator_engine, deepseek_api_key=deepseek_api_key)
+                    st.session_state.debug_logs = []
+                    st.session_state.last_diag = None
+                    raw = tool.smart_parse(tool.fetch_url(url))
 
-                        if not detected_brand:
-                            for row in st.session_state.raw_data['specs']:
-                                if row['label'].strip() in ["厂商", "Manufacturer"]:
-                                    detected_brand = row['row_values'][0] 
-                                    break
-                        tool.log(f"Brand after rescue: '{detected_brand}'")
+                    # URL 指向单款 /m{id}/ 但服务端返回多款时，按 carId 兜底过滤
+                    target_car_id = extract_yiche_car_id(url)
+                    if target_car_id and len(raw.get("models", [])) > 1:
+                        raw, matched = filter_raw_to_car_id(raw, target_car_id)
+                        if matched:
+                            st.info(f"🎯 URL 指向单款 (carId={target_car_id})，客户端兜底过滤到这一款：**{raw['models'][0]}**")
 
-                        if not detected_series:
-                            first_model = st.session_state.raw_data['models'][0]
-                            detected_series = tool.clean_name_string(first_model)
-                            tool.log(f"Fallback Series from Model Name: '{detected_series}'")
+                    st.session_state.raw_data = raw
 
-                        detected_series = tool.clean_name_string(detected_series)
-                        detected_series = re.sub(r'^\s*[\d\.]+[wW万]?\s*', '', detected_series)
-                        
-                        tool.log(f"Series after Cleaning: '{detected_series}'")
-
-                        if detected_brand:
-                            brand_en = tool.translate_text(detected_brand).replace(" Auto", "").replace(" Automobile", "").strip()
-                        else:
-                            brand_en = ""
-                            
-                        series_en = tool.translate_text(detected_series).strip()
-                        series_en = tool.clean_name_string(series_en)
-                        tool.log(f"Final Translated Series: '{series_en}'")
-
-                        if brand_en and (brand_en.lower() not in series_en.lower()):
-                            final_suggestion = f"{brand_en} {series_en}".strip()
-                        else:
-                            final_suggestion = series_en.strip()
-                            
-                        st.session_state.suggested_series = final_suggestion
+                    if not st.session_state.raw_data['models']:
+                        d = st.session_state.get("last_diag") or {}
+                        reason = d.get("blocker") or "HTML 页面解析完但没找到车型块 (.selected-car-box) 和 API 数据——可能页面结构变了或被跳转"
+                        st.error(f"🚫 抓不到车型数据：{reason}")
+                        with st.expander("🔍 诊断详情（把这个截图发给我）", expanded=True):
+                            render_diag_panel()
+                    else:
+                        st.session_state.suggested_series = build_series_suggestion(st.session_state.raw_data, tool)
+                        st.session_state.suggested_series_language = st.session_state.output_language
+                        st.session_state.car_series_name = st.session_state.suggested_series
                         st.session_state.step = 2
                         st.rerun()
-                except Exception as e: st.error(str(e))
+                except Exception as e:
+                    err_str = str(e)
+                    st.error(err_str)
+                    if "WAF" in err_str or "验证码" in err_str or "TCaptcha" in err_str:
+                        st.warning(
+                            "🔓 **一次性解决方案：终端跑 `python3 warmup.py`**\n\n"
+                            "浏览器会弹出易车首页，手动解一次验证码 + 浏览一两个页面 + 回终端按 Enter 保存 cookies，"
+                            "之后抓取就不再被拦。cookies 失效时（通常几天/几周）再跑一次即可。"
+                        )
+                    with st.expander("🔍 诊断详情", expanded=True):
+                        render_diag_panel()
 
 elif st.session_state.step == 2:
     raw = st.session_state.raw_data
     all_m = raw['models']
-    
+
+    if st.session_state.get('suggested_series_language') != st.session_state.output_language:
+        tool = SpecLogic(yiche_proxy, translator_proxy, target_language=language_config["code"], translator_engine=translator_engine, deepseek_api_key=deepseek_api_key)
+        st.session_state.suggested_series = build_series_suggestion(raw, tool)
+        st.session_state.suggested_series_language = st.session_state.output_language
+        st.session_state.car_series_name = st.session_state.suggested_series
+
     st.sidebar.markdown("---")
     st.sidebar.markdown("##### 📝 命名优化")
-    st.session_state.car_series_en = st.sidebar.text_input(
-        "车系英文名 (表头)", 
-        value=st.session_state.suggested_series,
+    st.sidebar.text_input(
+        language_config["series_label"],
+        key="car_series_name",
         help="系统已尝试自动翻译，你可以手动修改。"
     )
-    
+
     st.subheader("🛠️ 车型选择与单独报价")
     st.info("👇 请在下方表格的 'Quotation' 列输入每款车的价格（例如：$15,000 FOB）")
 
     sel = st.multiselect(f"选择车型 ({len(all_m)})", all_m, default=all_m)
-    
-    if not sel: 
+
+    if not sel:
         st.warning("至少选择一款车型！")
     else:
         quote_df = pd.DataFrame({
             "Model Name (Original)": sel,
             "Quotation": [""] * len(sel)
         })
-        
+
         edited_df = st.data_editor(
-            quote_df, 
-            hide_index=True, 
+            quote_df,
+            hide_index=True,
             use_container_width=True,
             column_config={
                 "Model Name (Original)": st.column_config.TextColumn(disabled=True),
@@ -815,7 +1234,7 @@ elif st.session_state.step == 2:
         st.divider()
         st.caption("预览部分配置数据：")
         st.dataframe([{"Label": r['label'], **{m: v for m, v in zip(all_m, r['row_values']) if m in sel}} for r in raw['specs'][:3]])
-        
+
         if st.button("✨ 生成 HTML", type="primary"):
             quotes_map = dict(zip(edited_df["Model Name (Original)"], edited_df["Quotation"]))
 
@@ -825,23 +1244,49 @@ elif st.session_state.step == 2:
                 row_values = r.get("row_values") or []
                 picked_values = [row_values[i] if i < len(row_values) else "-" for i in idxs]
                 new_specs.append({"section": r["section"], "label": r["label"], "row_values": picked_values})
-            
-            tool = SpecLogic(proxy)
+
+            tool = SpecLogic(yiche_proxy, translator_proxy, target_language=language_config["code"], translator_engine=translator_engine, deepseek_api_key=deepseek_api_key)
             st.empty()
             try:
+                st.session_state.last_selected_models = sel
+                st.session_state.last_quotes_map = quotes_map
                 st.session_state.processed_data = tool.batch_translate(
-                    {"models":sel,"specs":new_specs}, 
-                    lambda x:None, 
-                    st.session_state.get('car_series_en',''),
+                    {"models": sel, "specs": new_specs},
+                    lambda x: None,
+                    st.session_state.get('car_series_name', ''),
                     quotes_map=quotes_map
                 )
-                st.session_state.step = 3; st.rerun()
-            except Exception as e: st.error(str(e))
+                st.session_state.processed_data_language = st.session_state.output_language
+                st.session_state.step = 3
+                st.rerun()
+            except Exception as e:
+                st.error(str(e))
 
 elif st.session_state.step == 3:
-    tool = SpecLogic()
+    if st.session_state.get('processed_data_language') != st.session_state.output_language and st.session_state.raw_data and st.session_state.last_selected_models:
+        raw = st.session_state.raw_data
+        all_m = raw['models']
+        tool = SpecLogic(yiche_proxy, translator_proxy, target_language=language_config["code"], translator_engine=translator_engine, deepseek_api_key=deepseek_api_key)
+        st.session_state.suggested_series = build_series_suggestion(raw, tool)
+        st.session_state.suggested_series_language = st.session_state.output_language
+        st.session_state.car_series_name = st.session_state.suggested_series
+        idxs = [all_m.index(m) for m in st.session_state.last_selected_models]
+        new_specs = []
+        for r in raw["specs"]:
+            row_values = r.get("row_values") or []
+            picked_values = [row_values[i] if i < len(row_values) else "-" for i in idxs]
+            new_specs.append({"section": r["section"], "label": r["label"], "row_values": picked_values})
+        st.session_state.processed_data = tool.batch_translate(
+            {"models": st.session_state.last_selected_models, "specs": new_specs},
+            lambda x: None,
+            st.session_state.get('car_series_name', ''),
+            quotes_map=st.session_state.last_quotes_map
+        )
+        st.session_state.processed_data_language = st.session_state.output_language
+
+    tool = SpecLogic(target_language=language_config["code"])
     html = tool.render_html(st.session_state.processed_data)
-    col1, col2 = st.columns([1,5])
+    col1, col2 = st.columns([1, 5])
     with col1:
         if st.button("⬅️ 返回修改"): st.session_state.step = 2; st.rerun()
     with col2:
