@@ -35,15 +35,33 @@ class DeepSeekTranslator:
             "automotive export specification sheets. "
             "Translation rules: "
             "(1) Use standard industry terminology (e.g., 前置前驱→FWD, 多连杆→Multi-link, 涡轮增压→Turbocharged, 适时四驱→On-demand 4WD). "
-            "(2) Preserve all numbers, units, and measurements exactly (L, kW, Nm, km/h, mm, kg, %, etc.). "
+            "(2) Preserve ALL numbers, units, measurements, and Chinese price notation (元, 万元, 万) EXACTLY — do not translate or convert (e.g., '7000元' stays '7000元'). "
             "(3) Keep Chinese car brand names in their official international form (BYD, Chery, Jetour, NIO, Geely, GWM, Zeekr, etc.). "
-            "(4) Keep the output concise — it's a spec-table cell, not a sentence. "
-            "(5) Return ONLY the translation. No quotes, no explanation, no markdown, no leading/trailing whitespace."
+            "(4) Preserve ● (standard) and ○ (optional) markers at the exact same position in output. "
+            "(5) DO NOT add the word 'Optional' or equivalent after ○ — the symbol alone conveys 'optional'. "
+            "(6) Preserve newlines (\\n) and the line structure of the input exactly. "
+            "(7) Keep the output concise — it's a spec-table cell, not a sentence. "
+            "(8) Return ONLY the translation. No quotes, no explanation, no markdown, no leading/trailing whitespace."
         )
+
+    @staticmethod
+    def _strip_marker(text):
+        # 返回 (marker, body)。标记只可能是 "● " / "○ " / 纯 "●" / 纯 "○"。
+        # 由客户端控制再加回去，不让 LLM 自己处理——LLM 经常把 ○ 翻成 "Optional"、丢 ●/元。
+        if not text: return "", text
+        if text in ("●", "○"): return text, ""
+        if text.startswith("● "): return "● ", text[2:]
+        if text.startswith("○ "): return "○ ", text[2:]
+        return "", text
 
     def translate(self, text):
         if not text or not text.strip():
             return text
+        marker, body = self._strip_marker(text)
+        if not body:
+            return marker  # 纯标记，无须翻译
+        if not re.search(r'[\u4e00-\u9fa5]', body):
+            return f"{marker}{body}" if marker else body  # 无中文，不调 LLM
         try:
             resp = self.session.post(
                 self.ENDPOINT,
@@ -51,7 +69,7 @@ class DeepSeekTranslator:
                     "model": "deepseek-chat",
                     "messages": [
                         {"role": "system", "content": self.system_prompt},
-                        {"role": "user", "content": text},
+                        {"role": "user", "content": body},
                     ],
                     "temperature": 0.1,
                     "max_tokens": 200,
@@ -59,59 +77,85 @@ class DeepSeekTranslator:
                 timeout=30,
             )
             resp.raise_for_status()
-            return resp.json()["choices"][0]["message"]["content"].strip()
+            translated = resp.json()["choices"][0]["message"]["content"].strip()
+            return f"{marker}{translated}" if marker else translated
         except Exception:
             return text
 
     def bulk_translate(self, texts, batch_size=30, max_workers=5):
         # 一次 prompt 翻一整个 batch，返回 JSON 数组。比单条调快 5-10 倍。
-        # 某个 batch 失败会回退到单条调用。
+        # 关键：所有 ●/○ 标记 + 无中文项在此函数里完全跳过 LLM，保证标记不丢、数字不乱。
         if not texts:
             return {}
         unique = list(dict.fromkeys(str(t) for t in texts))
-        batches = [unique[i:i+batch_size] for i in range(0, len(unique), batch_size)]
 
-        def translate_batch(batch):
-            user_prompt = (
-                "Translate each Chinese item in the JSON array below. "
-                "Return ONLY a JSON object of the form {\"translations\": [...]} where "
-                "the array has the SAME length and ORDER as the input. "
-                "Do not merge, split, or reorder items.\n\n"
-                f"Items: {json.dumps(batch, ensure_ascii=False)}"
-            )
-            try:
-                r = self.session.post(
-                    self.ENDPOINT,
-                    json={
-                        "model": "deepseek-chat",
-                        "messages": [
-                            {"role": "system", "content": self.system_prompt},
-                            {"role": "user", "content": user_prompt},
-                        ],
-                        "temperature": 0.1,
-                        "response_format": {"type": "json_object"},
-                        "max_tokens": 4000,
-                    },
-                    timeout=90,
+        # 第一遍：剥标记，挑出真正需要送 LLM 的纯中文 body
+        marker_map = {}  # orig → (marker, body)
+        to_translate = []
+        seen_body = set()
+        for orig in unique:
+            marker, body = self._strip_marker(orig)
+            marker_map[orig] = (marker, body)
+            if body and re.search(r'[\u4e00-\u9fa5]', body) and body not in seen_body:
+                seen_body.add(body)
+                to_translate.append(body)
+
+        body_translations = {}
+        if to_translate:
+            batches = [to_translate[i:i+batch_size] for i in range(0, len(to_translate), batch_size)]
+
+            def translate_batch(batch):
+                user_prompt = (
+                    "Translate each Chinese item in the JSON array below. "
+                    "CRITICAL: preserve ALL numbers, units, and Chinese currency (元, 万元, 万) EXACTLY. "
+                    "Do NOT output 'Optional' or equivalent — this tool adds standard/optional markers itself. "
+                    "Return ONLY a JSON object {\"translations\": [...]} with the SAME length and ORDER as input. "
+                    "Do not merge, split, or reorder.\n\n"
+                    f"Items: {json.dumps(batch, ensure_ascii=False)}"
                 )
-                r.raise_for_status()
-                raw = r.json()["choices"][0]["message"]["content"]
-                parsed = json.loads(raw)
-                arr = parsed.get("translations") if isinstance(parsed, dict) else None
-                if not isinstance(arr, list) or len(arr) != len(batch):
+                try:
+                    r = self.session.post(
+                        self.ENDPOINT,
+                        json={
+                            "model": "deepseek-chat",
+                            "messages": [
+                                {"role": "system", "content": self.system_prompt},
+                                {"role": "user", "content": user_prompt},
+                            ],
+                            "temperature": 0.1,
+                            "response_format": {"type": "json_object"},
+                            "max_tokens": 4000,
+                        },
+                        timeout=90,
+                    )
+                    r.raise_for_status()
+                    raw = r.json()["choices"][0]["message"]["content"]
+                    parsed = json.loads(raw)
+                    arr = parsed.get("translations") if isinstance(parsed, dict) else None
+                    if not isinstance(arr, list) or len(arr) != len(batch):
+                        return None
+                    return dict(zip(batch, (str(x).strip() for x in arr)))
+                except Exception:
                     return None
-                return dict(zip(batch, (str(x).strip() for x in arr)))
-            except Exception:
-                return None
 
+            with ThreadPoolExecutor(max_workers=max_workers) as ex:
+                for batch, partial in zip(batches, ex.map(translate_batch, batches)):
+                    if partial is None:
+                        for t in batch:
+                            body_translations[t] = self.translate(t)  # 回退逐条
+                    else:
+                        body_translations.update(partial)
+
+        # 第二遍：把标记加回去
         result = {}
-        with ThreadPoolExecutor(max_workers=max_workers) as ex:
-            for batch, partial in zip(batches, ex.map(translate_batch, batches)):
-                if partial is None:
-                    for t in batch:
-                        result[t] = self.translate(t)
-                else:
-                    result.update(partial)
+        for orig, (marker, body) in marker_map.items():
+            if not body:
+                result[orig] = marker  # 纯 ● / 纯 ○
+            elif body in body_translations:
+                result[orig] = f"{marker}{body_translations[body]}"
+            else:
+                # 无中文 body / LLM 漏翻 → 保留 body 原文，仍挂上 marker
+                result[orig] = f"{marker}{body}"
         return result
 
 # ==========================================
@@ -347,6 +391,55 @@ def build_series_suggestion(raw_data, tool):
     return translated_series
 
 
+def _space_before_price(s):
+    # 中文和数字直接相连时插空格：
+    #   "通风7000元" → "通风 7000元"
+    #   "加热3300"  → "加热 3300"
+    #   "选配22400元" → "选配 22400元"
+    # 不动纯字母数字组合（"2.0L"、"LED"、"4749*1900"）。
+    return re.sub(r'([\u4e00-\u9fa5])(\d)', r'\1 \2', s)
+
+
+def normalize_compound_value(s):
+    """
+    把 Yiche 一个单元格里的复合值（多个 ●/○ + 价格）拆成标准多行形式：
+      "●加热○通风7000元"  → "●加热\n○通风 7000元"
+      "选配 2400元"       → "○ 2400元"            (选配 = ○)
+      "选装22400元"       → "○ 22400元"
+      "2.0L 涡轮"         → "2.0L 涡轮"           (没有标记，保留原样)
+    返回的字符串用 \n 分隔每一项，渲染时转成 <br>。
+    """
+    if s is None: return "-"
+    s = str(s).strip()
+    if not s or s in ("-", "●", "○"):
+        return s or "-"
+
+    # "选配"/"选装" 无标记时转为 ○ 前缀，保证和其他选装项渲染一致
+    if not re.search(r'[●○]', s):
+        s = re.sub(r'^\s*选[配装]\s*', '○ ', s)
+
+    if re.search(r'[●○]', s):
+        # 按 ●/○ 切分，保留分隔符
+        tokens = re.split(r'(●|○)', s)
+        items = []
+        i = 0
+        if tokens and tokens[0].strip():
+            items.append(_space_before_price(tokens[0].strip()))
+            i = 1
+        while i < len(tokens):
+            if tokens[i] in ('●', '○'):
+                marker = tokens[i]
+                body = tokens[i + 1].strip() if i + 1 < len(tokens) else ""
+                items.append(f"{marker} {_space_before_price(body)}" if body else marker)
+                i += 2
+            else:
+                i += 1
+        return '\n'.join(filter(None, items)) or s
+
+    # 无标记的纯文本，只确保数字前有空格
+    return _space_before_price(s)
+
+
 class SpecLogic:
     def __init__(self, yiche_proxy=None, translator_proxy=None, target_language="en",
                  translator_engine="deepseek", deepseek_api_key=None):
@@ -445,8 +538,9 @@ class SpecLogic:
                     v = vobj.get("value", "-")
                     if v is None or v == "": v = "-"
                     if str(v) == "1": v = "●"
-                    if str(v) == "2": v = "○ Optional"
-                    vals.append(str(v))
+                    elif str(v) == "2": v = "○"  # 不再带 " Optional"，○ 符号本身就表示选配
+                    else: v = normalize_compound_value(str(v))
+                    vals.append(v)
                 if len(vals) < len(car_models): vals.extend(["-"] * (len(car_models) - len(vals)))
                 specs.append({"section": cat.get("name", "General"), "label": param.get("name", ""), "row_values": vals})
 
@@ -533,11 +627,11 @@ class SpecLogic:
 
     def translate_text(self, text):
         if not text or text in ["-", "●", "○"]: return text
+        # 多行字符串按行翻译 —— LLM 处理单行更稳，避免换行/格式被弄乱。
+        # normalize_compound_value 产出的 "● 加热\n○ 通风 7000元" 会逐行走过下面的逻辑。
+        if isinstance(text, str) and '\n' in text:
+            return '\n'.join(self.translate_text(line) for line in text.split('\n'))
         if text in self.cache: return self.cache[text]
-        if text == "○ Optional":
-            translated = f"○ {self.language_config['optional']}"
-            self.cache[text] = translated
-            return translated
 
         working_text = text
         # 品牌词典对所有语言生效（官方国际品牌名跨语言通用）。
@@ -607,13 +701,19 @@ class SpecLogic:
             seen.add(s)
             to_translate.append((s, processed))
 
+        def collect_multiline(s):
+            # 多行字符串拆成单行去批量翻译 —— LLM 对单行更精确，cache 也更容易命中重复项
+            if not s: return
+            for line in str(s).split('\n'):
+                collect(line.strip())
+
         for m in data.get('models', []):
-            collect(self.clean_name_string(m))
+            collect_multiline(self.clean_name_string(m))
         for r in data.get('specs', []):
-            collect(r.get('section', ''))
-            collect(r.get('label', ''))
+            collect_multiline(r.get('section', ''))
+            collect_multiline(r.get('label', ''))
             for v in r.get('row_values', []):
-                collect(v)
+                collect_multiline(v)
 
         if not to_translate:
             return
@@ -902,12 +1002,19 @@ class SpecLogic:
                         <td class="label-col">{{ row.label }}</td>
                         {% for val in row['row_values'] %}
                         <td>
-                            {% if val == "●" %}<span class="dot">●</span>
-                            {% elif val == "○" %}<span class="opt">○</span>
-                            {% elif "●" in val %}<span class="dot">●</span> {{ val|replace("●","") }}
-                            {% elif "○" in val %}<span class="opt">○</span> {{ val|replace("○","") }}
-                            {% else %}{{ val }}
-                            {% endif %}
+                            {%- set lines = (val|string).split('\n') -%}
+                            {%- for line in lines -%}
+                                {%- if not loop.first %}<br>{% endif -%}
+                                {%- set stripped = line.strip() -%}
+                                {%- if stripped == "●" -%}<span class="dot">●</span>
+                                {%- elif stripped == "○" -%}<span class="opt">○</span>
+                                {%- elif stripped.startswith("● ") -%}<span class="dot">●</span>{{ stripped[1:] }}
+                                {%- elif stripped.startswith("●") -%}<span class="dot">●</span> {{ stripped[1:] }}
+                                {%- elif stripped.startswith("○ ") -%}<span class="opt">○</span>{{ stripped[1:] }}
+                                {%- elif stripped.startswith("○") -%}<span class="opt">○</span> {{ stripped[1:] }}
+                                {%- else -%}{{ stripped }}
+                                {%- endif -%}
+                            {%- endfor -%}
                         </td>
                         {% endfor %}
                     </tr>
